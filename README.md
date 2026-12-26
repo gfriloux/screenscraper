@@ -123,6 +123,14 @@ Common values for `JeuInfo::media(name)`:
 
 ## Changelog
 
+### 0.9.0 — Breaking change
+
+- **`reqwest` moved from 0.11 to 0.12.** The crate's public API names `reqwest` types:
+  `MediaDownload::new()` takes a `&reqwest::blocking::Client`, and the `Request` and
+  `Download` error variants carry a `reqwest::Error`. A caller that builds the client or
+  names that error type must depend on `reqwest` 0.12 as well. No function or type of
+  this crate changes, and HTTP/2 stays enabled.
+
 ### 0.8.1
 
 - **A search with no result no longer fails the whole call.** `jeuRecherche.php` answers
