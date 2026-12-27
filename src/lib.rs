@@ -9,7 +9,7 @@ use crate::jeuinfo::JeuInfo;
 use crate::system::System;
 use crate::userinfo::UserInfo;
 #[cfg(test)]
-use dotenv::dotenv;
+use dotenvy::dotenv;
 use snafu::{ResultExt, Snafu};
 
 pub struct ScreenScraper {
