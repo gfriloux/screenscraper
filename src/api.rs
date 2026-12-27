@@ -4,6 +4,8 @@ use super::system::System;
 use super::userinfo::UserInfo;
 use serde::Deserialize;
 use snafu::{ensure, ResultExt, Snafu};
+use std::io::Read;
+use std::time::{Duration, Instant};
 
 #[derive(Deserialize)]
 struct ResponseUserInfo {
@@ -87,6 +89,16 @@ pub enum Error {
 
   #[snafu(display("API error: {}", message))]
   Api { message: String },
+
+  #[snafu(display(
+    "Response from {} is larger than the {} byte limit, refusing to buffer it",
+    url,
+    limit
+  ))]
+  ResponseTooLarge { url: String, limit: u64 },
+
+  #[snafu(display("Failed to read the response body from {}: {}", url, source))]
+  Body { url: String, source: std::io::Error },
 }
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -194,25 +206,99 @@ fn truncated(body: &str) -> String {
   body.chars().take(BODY_MAX).collect()
 }
 
+/// Largest API (JSON) response the library agrees to buffer: 16 MiB.
+///
+/// The biggest legitimate answer is `systemesListe.php` (every system with all
+/// its names and media lists), or `jeuInfos.php` for a game with many regional
+/// medias; both are in the hundreds of KiB at most. 16 MiB leaves a wide margin
+/// while still stopping a runaway body. Media downloads (`download.rs`) stream to
+/// disk and are not subject to it.
+const API_BODY_MAX: u64 = 16 * 1024 * 1024;
+
+/// Total time allowed to receive one API response, body included. This is what
+/// `reqwest`'s default 30 s timeout gave `Response::text()` before the body was
+/// read in chunks; it is kept so that a server dripping one byte at a time
+/// cannot hold the caller (a per-`read` timeout alone would be reset each time).
+const API_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How much of an error response body is read at most (only the first
+/// [`BODY_MAX`] characters end up in the error message).
+const ERROR_BODY_READ: u64 = 64 * 1024;
+
+/// Reads `reader` until EOF or until more than `limit` bytes have arrived.
+/// Returns the bytes read (at most `limit`) and whether the limit was exceeded.
+/// Fails with `TimedOut` once `deadline` has passed between two reads.
+fn read_capped(
+  mut reader: impl Read,
+  limit: u64,
+  deadline: Instant,
+) -> std::io::Result<(Vec<u8>, bool)> {
+  let mut body = Vec::new();
+  let mut chunk = [0u8; 16 * 1024];
+  loop {
+    if Instant::now() >= deadline {
+      return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    let n = reader.read(&mut chunk)?;
+    if n == 0 {
+      return Ok((body, false));
+    }
+    let room = usize::try_from(limit).unwrap_or(usize::MAX) - body.len();
+    if n > room {
+      body.extend_from_slice(&chunk[..room]);
+      return Ok((body, true));
+    }
+    body.extend_from_slice(&chunk[..n]);
+  }
+}
+
 /// ScreenScraper reports its errors through the HTTP status code, not through
 /// `header.success` — an error body is not even JSON.
 ///
 /// `url` is the bare endpoint, never the request URL: the query string carries
 /// `devpassword` and `sspassword` and must never reach an error message.
 fn get(client: &reqwest::blocking::Client, url: &str, query: &[(&str, String)]) -> Result<String> {
+  get_with_limits(client, url, query, API_BODY_MAX, API_TOTAL_TIMEOUT)
+}
+
+fn get_with_limits(
+  client: &reqwest::blocking::Client,
+  url: &str,
+  query: &[(&str, String)],
+  max_body: u64,
+  total_timeout: Duration,
+) -> Result<String> {
+  let deadline = Instant::now() + total_timeout;
   let response = client
     .get(url)
     .query(query)
     .send()
     .context(RequestSnafu { url })?;
   let status = response.status();
-  let body = response.text().context(RequestSnafu { url })?;
+  let success = status.is_success();
+  let limit = if success { max_body } else { ERROR_BODY_READ };
   ensure!(
-    status.is_success(),
-    HttpSnafu {
+    !(success && response.content_length().is_some_and(|len| len > max_body)),
+    ResponseTooLargeSnafu {
+      url,
+      limit: max_body
+    }
+  );
+  let (bytes, exceeded) = read_capped(response, limit, deadline).context(BodySnafu { url })?;
+  let body = String::from_utf8_lossy(&bytes).into_owned();
+  if !success {
+    return HttpSnafu {
       url,
       status: status.as_u16(),
       body: truncated(&body),
+    }
+    .fail();
+  }
+  ensure!(
+    !exceeded,
+    ResponseTooLargeSnafu {
+      url,
+      limit: max_body
     }
   );
   Ok(body)
@@ -513,5 +599,139 @@ mod tests {
     assert!(msg.contains("430"), "got: {}", msg);
     assert!(!msg.contains("devpassword"), "got: {}", msg);
     assert!(!msg.contains("sspassword"), "got: {}", msg);
+  }
+
+  // --- Response size cap ---
+
+  use std::io::{Cursor, Write};
+  use std::net::TcpListener;
+
+  /// One-shot local HTTP server: reads the request, writes `raw` as the whole
+  /// response (headers included), then closes the connection.
+  fn serve_once(raw: Vec<u8>, drip: Option<Duration>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/api", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+      let (mut s, _) = listener.accept().unwrap();
+      let mut req = [0u8; 4096];
+      let _ = s.read(&mut req);
+      match drip {
+        None => {
+          let _ = s.write_all(&raw);
+        }
+        Some(pause) => {
+          for b in raw {
+            if s.write_all(&[b]).is_err() {
+              return;
+            }
+            let _ = s.flush();
+            std::thread::sleep(pause);
+          }
+        }
+      }
+    });
+    url
+  }
+
+  fn response(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut raw = format!("HTTP/1.1 {status}\r\n{headers}Connection: close\r\n\r\n").into_bytes();
+    raw.extend_from_slice(body);
+    raw
+  }
+
+  fn call(url: &str, max: u64) -> Result<String> {
+    get_with_limits(
+      &reqwest::blocking::Client::new(),
+      url,
+      &[("devpassword", "secret".to_string())],
+      max,
+      Duration::from_secs(5),
+    )
+  }
+
+  #[test]
+  fn read_capped_accepts_body_up_to_the_limit() {
+    let far = Instant::now() + Duration::from_secs(5);
+    let (body, exceeded) = read_capped(Cursor::new(vec![b'a'; 40_000]), 40_000, far).unwrap();
+    assert_eq!(body.len(), 40_000);
+    assert!(!exceeded);
+  }
+
+  #[test]
+  fn read_capped_stops_one_byte_past_the_limit() {
+    let far = Instant::now() + Duration::from_secs(5);
+    let (body, exceeded) = read_capped(Cursor::new(vec![b'a'; 40_001]), 40_000, far).unwrap();
+    assert_eq!(body.len(), 40_000);
+    assert!(exceeded);
+  }
+
+  #[test]
+  fn read_capped_fails_once_the_deadline_has_passed() {
+    let past = Instant::now() - Duration::from_secs(1);
+    let err = read_capped(Cursor::new(vec![b'a'; 10]), 100, past).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+  }
+
+  #[test]
+  fn get_returns_a_body_within_the_limit() {
+    let url = serve_once(response("200 OK", "Content-Length: 5\r\n", b"hello"), None);
+    assert_eq!(call(&url, 5).unwrap(), "hello");
+  }
+
+  #[test]
+  fn get_rejects_an_oversized_body_announced_by_content_length() {
+    let body = vec![b'x'; 1000];
+    let url = serve_once(response("200 OK", "Content-Length: 1000\r\n", &body), None);
+    match call(&url, 999) {
+      Err(Error::ResponseTooLarge { limit, .. }) => assert_eq!(limit, 999),
+      other => panic!("expected ResponseTooLarge, got {other:?}"),
+    }
+  }
+
+  #[test]
+  fn get_rejects_an_oversized_body_without_content_length() {
+    // No Content-Length: the body runs until the connection closes.
+    let body = vec![b'x'; 100_000];
+    let url = serve_once(response("200 OK", "", &body), None);
+    let err = call(&url, 50_000).unwrap_err();
+    assert!(matches!(err, Error::ResponseTooLarge { .. }), "got {err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains("larger than"), "got: {msg}");
+    assert!(!msg.contains("secret"), "got: {msg}");
+  }
+
+  #[test]
+  fn get_reports_http_status_even_when_the_error_body_is_oversized() {
+    let body = vec![b'e'; 200_000];
+    let url = serve_once(
+      response("430 Quota", "Content-Length: 200000\r\n", &body),
+      None,
+    );
+    match call(&url, 1000) {
+      Err(Error::Http { status, body, .. }) => {
+        assert_eq!(status, 430);
+        assert_eq!(body.chars().count(), BODY_MAX);
+      }
+      other => panic!("expected Http, got {other:?}"),
+    }
+  }
+
+  #[test]
+  fn get_gives_up_on_a_body_dripped_past_the_total_timeout() {
+    let url = serve_once(
+      response("200 OK", "", &vec![b'x'; 100]),
+      Some(Duration::from_millis(60)),
+    );
+    let started = Instant::now();
+    let err = get_with_limits(
+      &reqwest::blocking::Client::new(),
+      &url,
+      &[],
+      1000,
+      Duration::from_millis(300),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Body { .. }), "got {err:?}");
+    assert!(started.elapsed() < Duration::from_secs(3));
   }
 }
