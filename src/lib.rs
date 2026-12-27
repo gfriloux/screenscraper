@@ -139,8 +139,9 @@ impl Error {
     };
     match source {
       api::Error::Http { status, .. } => classify(*status),
-      api::Error::Request { .. } => ApiFailure::Transport,
-      api::Error::Parse { .. } => ApiFailure::Malformed,
+      api::Error::Request { .. } | api::Error::Body { .. } => ApiFailure::Transport,
+      // A 2xx answer the library refuses to use: same bucket as unparsable.
+      api::Error::Parse { .. } | api::Error::ResponseTooLarge { .. } => ApiFailure::Malformed,
       api::Error::Api { .. } => ApiFailure::Api,
     }
   }
