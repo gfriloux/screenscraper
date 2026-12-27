@@ -719,7 +719,7 @@ mod tests {
   #[test]
   fn get_gives_up_on_a_body_dripped_past_the_total_timeout() {
     let url = serve_once(
-      response("200 OK", "", &vec![b'x'; 100]),
+      response("200 OK", "", &[b'x'; 100]),
       Some(Duration::from_millis(60)),
     );
     let started = Instant::now();
